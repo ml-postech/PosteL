@@ -164,9 +164,11 @@ def postel_with_pseudo_label(data, num_classes, args, pseudo_label):
 def neighborhood_histogram_log_likelihood(label_histogram, label_distribution, degree_cutoff):
     likelihood = []
     mask = []
+    log_distribution = torch.log(label_distribution)
     for label_hist in label_histogram:
-        likeli = (label_distribution**label_hist).prod(dim=1)
-        likelihood.append(torch.log(likeli))
+        # A zero-count bin contributes log(1), even for zero or unavailable probabilities.
+        log_terms = torch.where(label_hist == 0, 0.0, label_hist * log_distribution)
+        likelihood.append(log_terms.sum(dim=1))
         mask.append(label_hist.sum()<degree_cutoff)
     likelihood = torch.stack(likelihood)
     mask = torch.tensor(mask).to(label_histogram.device)
@@ -174,11 +176,16 @@ def neighborhood_histogram_log_likelihood(label_histogram, label_distribution, d
     return likelihood, mask
 
 def prob_label_from_log_likelihood(log_likelihood, prior, temperature=1):
-    log_prob = log_likelihood + torch.log(prior)
-    log_prob = log_prob - log_prob.max()
-    prob = torch.exp(log_prob)
-    prob = torch.pow(prob, temperature)
-    prob = prob / prob.sum(dim=-1, keepdim=True)
+    if 0 < temperature < float('inf'):
+        # Working precision also preserves a small log prior next to a large negative likelihood.
+        log_prob = log_likelihood.to(torch.float64) + torch.log(prior.to(torch.float64))
+        log_prob = log_prob - log_prob.amax(dim=-1, keepdim=True)
+        prob = torch.softmax(log_prob * temperature, dim=-1)
+    else:
+        # Keep existing behavior for exceptional values of the exponent.
+        log_prob = log_likelihood + torch.log(prior)
+        prob = torch.exp(log_prob - log_prob.max()).pow(temperature)
+        prob = prob / prob.sum(dim=-1, keepdim=True)
     return prob.to(torch.float32), prob.isnan().max(dim=1).values
 
 def postel_nodewise(data, num_classes, args):
